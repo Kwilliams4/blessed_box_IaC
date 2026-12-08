@@ -8,15 +8,7 @@ import mysql from "mysql2/promise";
 const requiredEnvironmentVariables = ["DB_SECRET_ARN", "REPORT_QUERY"];
 const genderLabels = ["Unalabeled", "Boy", "Girl"];
 const ageGroupLabels = ["2-4", "5-9", "10-14"];
-const weekdayLabels = [
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-  "Sunday"
-];
+const ageNotRecordedLabel = "Not recorded";
 const secretsManager = new SecretsManagerClient({});
 const colors = {
   ink: "#18352B",
@@ -148,8 +140,11 @@ const getReportData = async (connection, centerId, period) => {
         );
       }
 
-      const ageGroup = String(row.age_group || "").trim();
-      if (!ageGroupLabels.includes(ageGroup)) {
+      const ageGroup =
+        row.age_group === null || row.age_group === undefined
+          ? null
+          : String(row.age_group).trim();
+      if (ageGroup !== null && !ageGroupLabels.includes(ageGroup)) {
         throw new Error(
           `REPORT_QUERY returned an unsupported age_group '${ageGroup}'`
         );
@@ -175,7 +170,12 @@ const getReportData = async (connection, centerId, period) => {
   return { centerName: centerName.trim(), dropoffs };
 };
 
-const summarizeDropoffs = (dropoffs, daysInPeriod) => {
+const summarizeDropoffs = (
+  dropoffs,
+  periodStart,
+  daysInPeriod,
+  utcOffsetMinutes
+) => {
   const genders = new Map(
     genderLabels.map((label) => [
       label,
@@ -187,7 +187,7 @@ const summarizeDropoffs = (dropoffs, daysInPeriod) => {
     ])
   );
   const ageGroups = new Map(
-    ageGroupLabels.map((label) => [
+    [...ageGroupLabels, ageNotRecordedLabel].map((label) => [
       label,
       {
         name: label,
@@ -196,18 +196,28 @@ const summarizeDropoffs = (dropoffs, daysInPeriod) => {
       }
     ])
   );
-  const weekdays = new Map(
-    weekdayLabels.map((label) => [
-      label,
-      {
-        name: label,
-        dropoffIds: new Set(),
-        boxes: 0
-      }
-    ])
+  const dailyRows = Array.from({ length: daysInPeriod }, (_, index) => {
+    const date = new Date(periodStart.getTime() + index * 86_400_000);
+    const dateKey = date.toISOString().slice(0, 10);
+    const label = new Intl.DateTimeFormat("en-US", {
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+      timeZone: "UTC"
+    }).format(date);
+    return {
+      dateKey,
+      name: label,
+      dropoffIds: new Set(),
+      boxes: 0
+    };
+  });
+  const dailyRowsByDate = new Map(
+    dailyRows.map((row) => [row.dateKey, row])
   );
   const dropoffIds = new Set();
   let totalBoxes = 0;
+  const genderAgeGroups = new Map();
 
   for (const dropoff of dropoffs) {
     dropoffIds.add(dropoff.id);
@@ -217,12 +227,35 @@ const summarizeDropoffs = (dropoffs, daysInPeriod) => {
     gender.dropoffIds.add(dropoff.id);
     gender.boxes += dropoff.boxes;
 
-    const ageGroup = ageGroups.get(dropoff.ageGroup);
+    const ageGroup = ageGroups.get(
+      dropoff.ageGroup ?? ageNotRecordedLabel
+    );
+    if (!ageGroup) {
+      throw new Error(`Unsupported age group '${dropoff.ageGroup}'`);
+    }
     ageGroup.dropoffIds.add(dropoff.id);
     ageGroup.boxes += dropoff.boxes;
 
-    const weekdayIndex = (dropoff.date.getUTCDay() + 6) % 7;
-    const weekday = weekdays.get(weekdayLabels[weekdayIndex]);
+    const ageGroupName = dropoff.ageGroup ?? ageNotRecordedLabel;
+    const classificationKey = `${dropoff.gender}\u0000${ageGroupName}`;
+    const classification = genderAgeGroups.get(classificationKey) || {
+      gender: dropoff.gender,
+      ageGroup: ageGroupName,
+      boxes: 0
+    };
+    classification.boxes += dropoff.boxes;
+    genderAgeGroups.set(classificationKey, classification);
+
+    const localDate = new Date(
+      dropoff.date.getTime() + utcOffsetMinutes * 60_000
+    );
+    const dateKey = localDate.toISOString().slice(0, 10);
+    const weekday = dailyRowsByDate.get(dateKey);
+    if (!weekday) {
+      throw new Error(
+        `Drop-off '${dropoff.id}' falls outside the report period`
+      );
+    }
     weekday.dropoffIds.add(dropoff.id);
     weekday.boxes += dropoff.boxes;
   }
@@ -233,7 +266,6 @@ const summarizeDropoffs = (dropoffs, daysInPeriod) => {
       dropoffs: group.dropoffIds.size,
       boxes: group.boxes
     }));
-  const weekdayRows = toRows(weekdays);
   const highestImpactGroup = (groups) => {
     const leader = groups.reduce((highest, group) =>
       group.boxes > highest.boxes ? group : highest
@@ -247,9 +279,22 @@ const summarizeDropoffs = (dropoffs, daysInPeriod) => {
     averageDropoffsPerDay: dropoffIds.size / daysInPeriod,
     genders: toRows(genders),
     ageGroups: toRows(ageGroups),
-    weekdays: weekdayRows,
+    weekdays: dailyRows.map((row) => ({
+      name: row.name,
+      dropoffs: row.dropoffIds.size,
+      boxes: row.boxes
+    })),
+    genderAgeGroups: [...genderAgeGroups.values()].sort((left, right) => {
+      const genderOrder = genderLabels.indexOf(left.gender) -
+        genderLabels.indexOf(right.gender);
+      if (genderOrder !== 0) return genderOrder;
+      const ageLabels = [...ageGroupLabels, ageNotRecordedLabel];
+      return ageLabels.indexOf(left.ageGroup) - ageLabels.indexOf(right.ageGroup);
+    }),
     topGender: highestImpactGroup(toRows(genders)),
-    topAgeGroup: highestImpactGroup(toRows(ageGroups))
+    topAgeGroup: highestImpactGroup(
+      ageGroupLabels.map((label) => ageGroups.get(label))
+    )
   };
 };
 
@@ -264,7 +309,7 @@ const getDropoffDetails = (dropoffs) => {
       boxes: 0
     };
     detail.genders.add(dropoff.gender);
-    detail.ageGroups.add(dropoff.ageGroup);
+    detail.ageGroups.add(dropoff.ageGroup ?? ageNotRecordedLabel);
     detail.boxes += dropoff.boxes;
     detailsById.set(dropoff.id, detail);
   }
@@ -276,14 +321,31 @@ const getDropoffDetails = (dropoffs) => {
   }));
 };
 
-const formatDropoffDate = (value) => {
+const formatDropoffDate = (value, utcOffsetMinutes) => {
   if (!value) return "-";
-  const date = value instanceof Date ? value : new Date(value);
+  const date = new Date(
+    (value instanceof Date ? value : new Date(value)).getTime() +
+      utcOffsetMinutes * 60_000
+  );
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "2-digit",
     year: "numeric",
+    timeZone: "UTC"
+  }).format(date);
+};
+
+const formatGeneratedAt = (value, utcOffsetMinutes) => {
+  const date = new Date(
+    value.getTime() + utcOffsetMinutes * 60_000
+  );
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "2-digit",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
     timeZone: "UTC"
   }).format(date);
 };
@@ -531,7 +593,12 @@ export const generateReportPdf = async ({
   centerName,
   periodLabel,
   dropoffs,
-  daysInPeriod = 7
+  periodStart,
+  daysInPeriod = 7,
+  utcOffsetMinutes = 0,
+  generatedAt = new Date(),
+  sourceNote =
+    "Source: BlessedBox data returned by the configured report query. Ages are shown as recorded."
 }) => {
   if (!Array.isArray(dropoffs)) {
     throw new Error("dropoffs must be an array");
@@ -539,8 +606,26 @@ export const generateReportPdf = async ({
   if (!Number.isSafeInteger(daysInPeriod) || daysInPeriod < 1) {
     throw new Error("daysInPeriod must be a positive integer");
   }
+  if (
+    !Number.isSafeInteger(utcOffsetMinutes) ||
+    utcOffsetMinutes < -720 ||
+    utcOffsetMinutes > 840
+  ) {
+    throw new Error("utcOffsetMinutes must be between -720 and 840");
+  }
+  if (!(periodStart instanceof Date) || Number.isNaN(periodStart.getTime())) {
+    throw new Error("periodStart must be a valid Date");
+  }
+  if (!(generatedAt instanceof Date) || Number.isNaN(generatedAt.getTime())) {
+    throw new Error("generatedAt must be a valid Date");
+  }
 
-  const summary = summarizeDropoffs(dropoffs, daysInPeriod);
+  const summary = summarizeDropoffs(
+    dropoffs,
+    periodStart,
+    daysInPeriod,
+    utcOffsetMinutes
+  );
   const document = new PDFDocument({
     size: "A4",
     margins: { top: 48, bottom: 54, left: 48, right: 48 },
@@ -583,9 +668,18 @@ export const generateReportPdf = async ({
     .fontSize(9)
     .fillColor("#D8E6DF")
     .text(`Collection week  |  ${periodLabel}`, left + 18, 141);
+  document
+    .font("Helvetica")
+    .fontSize(7.5)
+    .fillColor("#D8E6DF")
+    .text(
+      `Generated  |  ${formatGeneratedAt(generatedAt, utcOffsetMinutes)}`,
+      left + 18,
+      158
+    );
 
-  document.roundedRect(left, 187, contentWidth, 47, 3).fill("#FFF2E1");
-  document.rect(left, 187, 4, 47).fill(colors.orange);
+  document.roundedRect(left, 187, contentWidth, 65, 3).fill("#FFF2E1");
+  document.rect(left, 187, 4, 65).fill(colors.orange);
   document
     .font("Helvetica-Bold")
     .fontSize(8)
@@ -603,8 +697,13 @@ export const generateReportPdf = async ({
         width: contentWidth - 25
       }
     );
+  document
+    .font("Helvetica")
+    .fontSize(6.5)
+    .fillColor(colors.muted)
+    .text(sourceNote, left + 13, 231, { width: contentWidth - 25 });
 
-  let y = 250;
+  let y = 267;
   const gap = 8;
   const cardWidth = (contentWidth - gap * 4) / 5;
   const metrics = [
@@ -670,13 +769,58 @@ export const generateReportPdf = async ({
   drawComparisonChart(
     document,
     "Boxes by age group",
-    "Percent of all age-classified boxes",
+    "Percent of all boxes; age not recorded shown separately",
     summary.ageGroups,
     left + chartWidth + 18,
     y,
     chartWidth
   );
   y += 200;
+
+  const distributionColumns = [
+    { label: "GENDER", x: left + 10, width: 110 },
+    { label: "AGE GROUP", x: left + 135, width: 150 },
+    {
+      label: "BOXES",
+      x: left + contentWidth - 125,
+      width: 65,
+      align: "right"
+    },
+    {
+      label: "SHARE",
+      x: left + contentWidth - 55,
+      width: 45,
+      align: "right"
+    }
+  ];
+  const boxDistributionRows = summary.genderAgeGroups.map((row) => [
+    row.gender,
+    row.ageGroup,
+    row.boxes.toLocaleString("en-US"),
+    summary.totalBoxes > 0
+      ? `${((row.boxes / summary.totalBoxes) * 100).toFixed(1)}%`
+      : "0.0%"
+  ]);
+  y = drawReportTable(
+    document,
+    "Box counts by gender and age group",
+    distributionColumns,
+    boxDistributionRows,
+    y,
+    [
+      "TOTAL",
+      "",
+      summary.totalBoxes.toLocaleString("en-US"),
+      summary.totalBoxes > 0 ? "100.0%" : "0.0%"
+    ]
+  );
+  y = addPageIfNeeded(document, y, 20);
+  document
+    .font("Helvetica")
+    .fontSize(7)
+    .fillColor(colors.muted)
+    .text("Share is each row's boxes as a percentage of all boxes in this report.", left, y);
+  y += 18;
 
   const detailColumns = [
     { label: "DROP-OFF #", x: left + 10, width: 116 },
@@ -694,7 +838,7 @@ export const generateReportPdf = async ({
     detailColumns,
     orderedDropoffs.map((dropoff) => [
       dropoff.id,
-      formatDropoffDate(dropoff.date),
+      formatDropoffDate(dropoff.date, utcOffsetMinutes),
       dropoff.gender,
       dropoff.ageGroup,
       dropoff.boxes.toLocaleString("en-US")
@@ -710,6 +854,8 @@ export const generateReportPdf = async ({
   );
 
   const pageRange = document.bufferedPageRange();
+  const footerY =
+    document.page.height - document.page.margins.bottom - 10;
   for (
     let page = pageRange.start;
     page < pageRange.start + pageRange.count;
@@ -723,7 +869,7 @@ export const generateReportPdf = async ({
       .text(
         "BlessedBox  |  Collection impact report",
         left,
-        document.page.height - 35,
+        footerY,
         {
           lineBreak: false
         }
@@ -731,7 +877,7 @@ export const generateReportPdf = async ({
     document.text(
       `${page + 1} / ${pageRange.count}`,
       left,
-      document.page.height - 35,
+      footerY,
       {
         width: contentWidth,
         align: "right",
@@ -765,6 +911,7 @@ export const handler = async (event) => {
     const pdf = await generateReportPdf({
       ...reportData,
       periodLabel: period.label,
+      periodStart: period.start,
       daysInPeriod: Math.ceil((period.endExclusive - period.start) / 86400000)
     });
 

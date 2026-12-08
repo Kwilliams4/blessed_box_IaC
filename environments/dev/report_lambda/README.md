@@ -31,16 +31,17 @@ end. The query must return these aliases:
   when the center has no matching drop-offs.
 - `dropoff_date`: date/time of the drop-off.
 - `gender_category`: `Unalabeled`, `Boy`, or `Girl`.
-- `age_group`: `2-4`, `5-9`, or `10-14`.
+- `age_group`: `2-4`, `5-9`, `10-14`, or `NULL` when age was not recorded.
 - `box_count`: number of boxes represented by that drop-off/gender/age row.
 
 Return one row per drop-off, gender, and age-group combination. The report
 counts unique drop-off numbers, sums boxes, compares drop-offs and boxes by
 gender, age group, and weekday, and combines classifications in the detail
-list. The weekday comparison uses UTC dates. Use a `LEFT JOIN` so the center
-name remains available for an empty week. The repository does not include the
-application database schema, so the query must be matched to that schema when
-the Lambda is wired into infrastructure.
+list. Rows with no recorded age are shown separately and are excluded from the
+top age-group metric. The weekday comparison uses UTC dates. Use a `LEFT JOIN`
+so the center name remains available for an empty week. The repository does not
+include the application database schema, so the query must be matched to that
+schema when the Lambda is wired into infrastructure.
 
 ## Output
 
